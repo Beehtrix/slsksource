@@ -4,6 +4,12 @@ Built from the git log of branch `feat/parallel-alternates`. Dates are commit da
 Only two deployed builds are known from outside this repository: 4b48fbc and c254b79.
 Everything in between is grouped by day.
 
+## 0.3.5 (2026-12-14)
+
+- Play: when the only copy of a file sits in the peer's queue, SlskSource now waits for it until the play's time budget
+  ends, in place of giving up after about 9 s with HTTP 502. Seen live: the peer began to send one second after the
+  give-up. It applies only when no other copy can be asked and no rescue search fits the time left; other cases are unchanged.
+
 ## 0.3.4 (2026-12-11)
 
 - Docker with gluetun: `docker-compose.vpn.yml` now starts slskd only when gluetun is healthy and restarts slskd when
