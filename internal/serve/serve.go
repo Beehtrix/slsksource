@@ -1699,6 +1699,9 @@ func (s *Server) copyGrowing(ctx context.Context, user string, f library.File, s
 	// them: the count rising between two looks is this attempt delivering.
 	sawFrom, sawBytes := "", int64(-1)
 	var lastSrc Source
+	// queued is whether slskd's last record says the peer has the request in
+	// its queue (or is starting the transfer): the peer has not refused.
+	queued := false
 	for pos <= end {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1863,7 +1866,9 @@ func (s *Server) copyGrowing(ctx context.Context, user string, f library.File, s
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			tr, ok, err := s.Daemon().Transfer(cctx, src.User, src.File.Remote)
 			cancel()
+			queued = false
 			if err == nil && ok {
+				queued = waiting(tr)
 				s.note(user, f, src.User, tr.BytesTransferred)
 				s.learnSize(src.User, src.File, tr)
 				if tr.Done() && !tr.Succeeded() {
@@ -1889,7 +1894,12 @@ func (s *Server) copyGrowing(ctx context.Context, user string, f library.File, s
 			if _, done := s.finished(user, f); done {
 				continue
 			}
-			why = fmt.Sprintf("nothing arrived in %s", fbWait.Round(time.Millisecond))
+			if !queued || !s.soleCopy(ctx, user, f, src) {
+				why = fmt.Sprintf("nothing arrived in %s", fbWait.Round(time.Millisecond))
+			}
+			// else: nobody else can be asked, so giving up now only fails the
+			// press while the peer may still start. Wait on; the limit above
+			// ends the wait with the budget.
 		}
 		if why != "" {
 			if !s.next(ctx, user, f, src, why) {
@@ -1908,6 +1918,41 @@ func (s *Server) copyGrowing(ctx context.Context, user string, f library.File, s
 		}
 	}
 	return nil
+}
+
+// waiting is a transfer the peer has not refused: it holds the request in its
+// queue, or is about to send.
+func waiting(tr slskd.Transfer) bool {
+	return !tr.Done() && (strings.Contains(tr.State, "Queued") || strings.Contains(tr.State, "Requested") || strings.Contains(tr.State, "Initializing"))
+}
+
+// soleCopy is whether src is the only copy of f that can still be asked in this
+// press: no other source is untried, no alternate is being asked, and no
+// rescue search can run in the time left (when one can, the failure leads to
+// it, as designed). It needs a press budget: a read without one waits as it
+// always did.
+func (s *Server) soleCopy(ctx context.Context, user string, f library.File, src Source) bool {
+	left, ok := BudgetLeft(ctx)
+	if !ok || left <= s.hopMargin() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.state(user, f)
+	if len(p.sides) > 0 || p.rescuing != nil || p.idx >= len(p.sources) || p.sources[p.idx] != src {
+		return false
+	}
+	for i, o := range p.sources {
+		if i != p.idx && !p.tried[o.User] {
+			return false
+		}
+	}
+	if s.Rescue != nil && s.clock().Sub(p.rescuedAt) >= rescueEvery {
+		if _, fits := s.SearchTime(ctx, s.rescueWait()); fits {
+			return false
+		}
+	}
+	return true
 }
 
 // startedAt is when slskd was asked for the source in use.
